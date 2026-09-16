@@ -27,6 +27,11 @@
  * enrollment to status='stopped', stopReason='replied' and skips scheduling.
  * A live conversation must never get talked over by a canned drip step.
  *
+ * STOP also voids already-queued sends: a prior tick may have inserted a
+ * pending ScheduledMessage before the realtor unenrolled, the contact
+ * replied, or the sequence disappeared. Those rows stay due until dispatch
+ * unless we cancel them here — processAuto would otherwise still send.
+ *
  * TENANT SCOPING: request-path reads/writes go through tenantTable()
  * (DripSequence, DripEnrollment, Contact, ContactActivity, InboxMessage,
  * AgentSettings, ScheduledMessage). The cron discovery query is a
@@ -382,6 +387,26 @@ async function processEnrollment(
   return 'scheduled';
 }
 
+/**
+ * Void still-pending drip sends for one enrollment. Only 'pending' rows —
+ * a 'sending' claim is already in the dispatcher's irreversible window, and
+ * 'completed' enrollments must still deliver their last scheduled step.
+ * Best-effort: a cancel failure is logged, never thrown; the dispatcher
+ * also refuses to send when the enrollment is already stopped.
+ */
+export async function cancelPendingDripMessages(
+  spaceId: string,
+  enrollmentId: string,
+): Promise<void> {
+  const { error } = await tenantTable(supabase, 'ScheduledMessage', { spaceId })
+    .update({ status: 'canceled', updatedAt: new Date().toISOString() })
+    .eq('status', 'pending')
+    .contains('detail', { source: 'drip', enrollmentId });
+  if (error) {
+    logger.warn('[drip.engine] pending drip cancel failed', { spaceId, enrollmentId }, error);
+  }
+}
+
 async function setEnrollmentStatus(
   enrollment: DripEnrollmentRow,
   status: 'completed' | 'stopped',
@@ -392,6 +417,10 @@ async function setEnrollmentStatus(
     .eq('id', enrollment.id);
   if (error) {
     logger.warn('[drip.engine] enrollment status update failed', { id: enrollment.id, status }, error);
+    return;
+  }
+  if (status === 'stopped') {
+    await cancelPendingDripMessages(enrollment.spaceId, enrollment.id);
   }
 }
 

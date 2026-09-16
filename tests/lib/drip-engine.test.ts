@@ -68,6 +68,10 @@ vi.mock('@/lib/supabase', () => {
             filters.push([col, val]);
             return chain;
           },
+          contains: (col: string, val: unknown) => {
+            filters.push([`contains:${col}`, val]);
+            return chain;
+          },
           then: (resolve: (v: { error: null }) => unknown) => resolve({ error: null }),
         };
         return chain;
@@ -140,6 +144,10 @@ function scheduledMessageInsert() {
 
 function enrollmentUpdates() {
   return calls.filter((c) => c.table === 'DripEnrollment' && c.op === 'update');
+}
+
+function scheduledMessageCancels() {
+  return calls.filter((c) => c.table === 'ScheduledMessage' && c.op === 'update');
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -255,6 +263,18 @@ describe('advanceEnrollments — stop-on-reply', () => {
     expect((update.payload as Record<string, unknown>).stopReason).toBe('replied');
     // The update is spaceId-scoped.
     expect(update.filters).toContainEqual(['spaceId', 'space-1']);
+
+    // Already-queued drip sends for this enrollment must be voided — otherwise
+    // processAuto still delivers after stop-on-reply.
+    const cancel = scheduledMessageCancels();
+    expect(cancel).toHaveLength(1);
+    expect((cancel[0].payload as Record<string, unknown>).status).toBe('canceled');
+    expect(cancel[0].filters).toContainEqual(['spaceId', 'space-1']);
+    expect(cancel[0].filters).toContainEqual(['status', 'pending']);
+    expect(cancel[0].filters).toContainEqual([
+      'contains:detail',
+      { source: 'drip', enrollmentId: 'enr-1' },
+    ]);
   });
 
   it('stops the enrollment when the reply landed as a ContactActivity row instead', async () => {
