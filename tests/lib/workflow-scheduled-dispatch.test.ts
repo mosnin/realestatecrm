@@ -28,11 +28,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 // (select.eq.lte.order.limit) resolves to `dueRows.value`; the Contact lookup
 // (select.eq.eq.maybeSingle) resolves to `contactRow.value`; the SpaceSetting
 // lookup resolves to `spaceSettingRow.value`.
-const { calls, dueRows, contactRow, spaceSettingRow, claimRows, recentSentCount } = vi.hoisted(() => ({
+const { calls, dueRows, contactRow, spaceSettingRow, enrollmentRow, claimRows, recentSentCount } = vi.hoisted(() => ({
   calls: [] as Array<{ table: string; op: 'insert' | 'update' | 'count'; payload: unknown; filters?: Array<[string, unknown]> }>,
   dueRows: { value: [] as unknown[] },
   contactRow: { value: null as unknown },
   spaceSettingRow: { value: null as unknown },
+  enrollmentRow: { value: null as unknown },
   // Rows the guarded claim UPDATE … .select('id') resolves to. Non-empty = the
   // 'pending'→'sending' flip won (claimed); empty = lost the claim (skipped).
   claimRows: { value: [{ id: 'claimed' }] as unknown[] },
@@ -105,7 +106,9 @@ vi.mock('@/lib/supabase', () => {
                     ? { ownerId: 'user-1' }
                     : table === 'User'
                       ? { clerkId: 'clerk_1' }
-                      : spaceSettingRow.value,
+                      : table === 'DripEnrollment'
+                        ? enrollmentRow.value
+                        : spaceSettingRow.value,
               error: null,
             }),
           then: (resolve: (v: { data: unknown[]; error: null }) => unknown) =>
@@ -175,6 +178,7 @@ beforeEach(() => {
   dueRows.value = [];
   contactRow.value = null;
   spaceSettingRow.value = null;
+  enrollmentRow.value = null;
   claimRows.value = [{ id: 'claimed' }]; // default: the claim succeeds (one row flipped).
   recentSentCount.value = 0; // default: under the cap.
   runAutonomousInstructionMock.mockReset();
@@ -573,6 +577,52 @@ describe('dispatchDueScheduledMessages: autonomy enforcement', () => {
         String((u.detail as { error?: string } | undefined)?.error ?? '').startsWith('Blocked because'),
       ),
     ).toBe(true);
+  });
+
+  it("'auto' drip row whose enrollment is stopped → NOT sent, status canceled (skipped)", async () => {
+    contactRow.value = CONTACT;
+    enrollmentRow.value = { id: 'enr-1', status: 'stopped' };
+    dueRows.value = [
+      {
+        id: 'sm-drip-stopped',
+        spaceId: 'space-1',
+        channel: 'sms',
+        recipientContactId: 'contact-1',
+        instruction: 'Day 0 intro',
+        autonomy: 'auto',
+        detail: { source: 'drip', enrollmentId: 'enr-1' },
+      },
+    ];
+
+    const summary = await dispatchDueScheduledMessages();
+
+    expect(sendSMSMock).not.toHaveBeenCalled();
+    expect(claimUpdates()).toHaveLength(0);
+    expect(notifyAutoSendMock).not.toHaveBeenCalled();
+    expect(recordOutboundMock).not.toHaveBeenCalled();
+    expect(statusUpdates().some((u) => u.status === 'canceled')).toBe(true);
+    expect(summary).toMatchObject({ skipped: 1, sent: 0, failed: 0 });
+  });
+
+  it("'auto' drip row whose enrollment is still enrolled → sends", async () => {
+    contactRow.value = CONTACT;
+    enrollmentRow.value = { id: 'enr-1', status: 'enrolled' };
+    dueRows.value = [
+      {
+        id: 'sm-drip-live',
+        spaceId: 'space-1',
+        channel: 'sms',
+        recipientContactId: 'contact-1',
+        instruction: 'Day 0 intro',
+        autonomy: 'auto',
+        detail: { source: 'drip', enrollmentId: 'enr-1' },
+      },
+    ];
+
+    const summary = await dispatchDueScheduledMessages();
+
+    expect(sendSMSMock).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ sent: 1, skipped: 0 });
   });
 
   it("'auto' email labels a failed inbox and does not pretend it sent", async () => {

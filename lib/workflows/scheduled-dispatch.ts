@@ -90,6 +90,15 @@ export interface DueScheduledMessage {
   recipientContactId: string | null;
   instruction: string;
   autonomy: WorkflowAutonomy;
+  detail?: unknown;
+}
+
+function dripEnrollmentIdFromDetail(detail: unknown): string | null {
+  if (!detail || typeof detail !== 'object') return null;
+  const source = (detail as { source?: unknown }).source;
+  const enrollmentId = (detail as { enrollmentId?: unknown }).enrollmentId;
+  if (source !== 'drip' || typeof enrollmentId !== 'string' || !enrollmentId) return null;
+  return enrollmentId;
 }
 
 async function spaceOwnerClerkId(spaceId: string): Promise<string | undefined> {
@@ -125,7 +134,7 @@ export interface DispatchSummary {
  *  abort the batch. */
 async function setStatus(
   id: string,
-  status: 'drafted' | 'sent' | 'failed',
+  status: 'drafted' | 'sent' | 'failed' | 'canceled',
   detail: Record<string, unknown>,
 ): Promise<void> {
   const { error } = await unscoped(supabase
@@ -274,6 +283,33 @@ async function processAuto(
   if (!contact) {
     await setStatus(row.id, 'failed', { stage: 'auto', error: 'contact not found in space' });
     return 'failed';
+  }
+
+  // Drip rows outlive the enrollment: unenroll / stop-on-reply / sequence
+  // delete cancel pending rows, but a due scan may have already loaded this
+  // one. Re-check before the irreversible claim — a stopped enrollment must
+  // never produce a client send. Completed enrollments still deliver their
+  // last queued step.
+  const dripEnrollmentId = dripEnrollmentIdFromDetail(row.detail);
+  if (dripEnrollmentId) {
+    const { data: enrollment, error: enrErr } = await tenantTable(supabase, 'DripEnrollment', {
+      spaceId: row.spaceId,
+    })
+      .select('id, status')
+      .eq('id', dripEnrollmentId)
+      .maybeSingle();
+    if (enrErr) {
+      await setStatus(row.id, 'failed', {
+        stage: 'auto',
+        error: `enrollment lookup failed: ${enrErr.message}`,
+      });
+      return 'failed';
+    }
+    const enrStatus = (enrollment as { status?: string } | null)?.status;
+    if (!enrollment || enrStatus === 'stopped') {
+      await setStatus(row.id, 'canceled', { stage: 'auto', canceledReason: 'enrollment_stopped' });
+      return 'skipped';
+    }
   }
 
   // The 'auto' send body. There is no human to compose it here, so the
@@ -491,7 +527,7 @@ export async function dispatchDueScheduledMessages(now: Date = new Date()): Prom
 
   const { data: rows, error } = await unscoped(supabase
     .from('ScheduledMessage'), 'post-fetch: caller verified parent scope before this id query')
-    .select('id, spaceId, channel, recipientContactId, instruction, autonomy')
+    .select('id, spaceId, channel, recipientContactId, instruction, autonomy, detail')
     .eq('status', 'pending')
     .lte('sendAt', now.toISOString())
     .order('sendAt', { ascending: true })

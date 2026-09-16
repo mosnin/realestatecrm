@@ -49,6 +49,10 @@ vi.mock('@/lib/supabase', () => ({
           eqCalls.push({ table, col, val });
           return chain;
         },
+        contains: (col: string, val: unknown) => {
+          eqCalls.push({ table, col: `contains:${col}`, val });
+          return chain;
+        },
         order: () => chain,
         limit: () => chain,
         in: (col: string, vals: unknown[]) => {
@@ -134,13 +138,29 @@ describe('DELETE /api/drip/enroll/[id]', () => {
   it('stops a live enrollment, scoping the write by id + spaceId + status=enrolled', async () => {
     const res = await stopEnrollment(new NextRequest('http://t'), params('enr-1'));
     expect(res.status).toBe(200);
-    expect(updateCalls).toHaveLength(1);
-    const payload = updateCalls[0].payload as Record<string, unknown>;
+    const enrollmentStop = updateCalls.find((c) => c.table === 'DripEnrollment');
+    expect(enrollmentStop).toBeDefined();
+    const payload = enrollmentStop!.payload as Record<string, unknown>;
     expect(payload.status).toBe('stopped');
     expect(payload.stopReason).toBe('unenrolled');
     expect(eqCalls).toContainEqual({ table: 'DripEnrollment', col: 'id', val: 'enr-1' });
     expect(eqCalls).toContainEqual({ table: 'DripEnrollment', col: 'spaceId', val: 'space-1' });
     expect(eqCalls).toContainEqual({ table: 'DripEnrollment', col: 'status', val: 'enrolled' });
+  });
+
+  it('cancels still-pending drip ScheduledMessages for the stopped enrollment', async () => {
+    const res = await stopEnrollment(new NextRequest('http://t'), params('enr-1'));
+    expect(res.status).toBe(200);
+    const cancel = updateCalls.find((c) => c.table === 'ScheduledMessage');
+    expect(cancel).toBeDefined();
+    expect((cancel!.payload as Record<string, unknown>).status).toBe('canceled');
+    expect(eqCalls).toContainEqual({ table: 'ScheduledMessage', col: 'spaceId', val: 'space-1' });
+    expect(eqCalls).toContainEqual({ table: 'ScheduledMessage', col: 'status', val: 'pending' });
+    expect(eqCalls).toContainEqual({
+      table: 'ScheduledMessage',
+      col: 'contains:detail',
+      val: { source: 'drip', enrollmentId: 'enr-1' },
+    });
   });
 });
 

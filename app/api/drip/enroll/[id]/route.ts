@@ -5,11 +5,13 @@
  * carries both `.eq('id', id)` AND `.eq('spaceId', space.id)`, so an
  * enrollment id from another tenant 404s instead of being stoppable.
  *
- * This does NOT touch lib/drip/engine.ts — it writes directly to
- * "DripEnrollment" the same way the engine's own setEnrollmentStatus does
- * (status='stopped', stopReason set, updatedAt bumped), for the one case the
- * engine itself never triggers: a realtor deciding by hand to pull a contact
- * out of a sequence. Only a currently-'enrolled' row can be stopped this way
+ * Writes directly to "DripEnrollment" the same way the engine's own
+ * setEnrollmentStatus does (status='stopped', stopReason set, updatedAt
+ * bumped), for the one case the engine itself never triggers: a realtor
+ * deciding by hand to pull a contact out of a sequence. After the stop
+ * lands, cancelPendingDripMessages voids any still-pending ScheduledMessage
+ * rows this enrollment already queued — otherwise the dispatcher would
+ * still auto-send. Only a currently-'enrolled' row can be stopped this way
  * — an already completed/stopped enrollment is left alone (idempotent no-op
  * surfaced as 409, not silently "succeeding" twice).
  */
@@ -20,6 +22,7 @@ import { getSpaceForUser } from '@/lib/space';
 import { supabase } from '@/lib/supabase';
 import { logger } from '@/lib/logger';
 import { tenantTable } from '@/lib/tenant-db';
+import { cancelPendingDripMessages } from '@/lib/drip/engine';
 
 export const runtime = 'nodejs';
 
@@ -58,6 +61,8 @@ export async function DELETE(_req: NextRequest, { params }: Params) {
     logger.error('[drip/enroll/id] stop failed', { spaceId: space.id, id }, error);
     return NextResponse.json({ error: 'Stop failed' }, { status: 500 });
   }
+
+  await cancelPendingDripMessages(space.id, id);
 
   return NextResponse.json({ ok: true });
 }
