@@ -168,3 +168,94 @@ describe('walkGraph — branching', () => {
     expect(res.steps.map((s) => s.nodeId)).toEqual(['c', 'hot']);
   });
 });
+
+describe('walkGraph — action stop', () => {
+  it('does not run downstream actions when a filter/delay returns stop', async () => {
+    const graph: WorkflowGraph = {
+      nodes: [
+        { id: 't', kind: 'trigger' },
+        {
+          id: 'gate',
+          kind: 'action',
+          action: { type: 'filter', config: { field: 'lead.score', operator: 'gte', value: 80 } },
+        },
+        { id: 'send', kind: 'action', action: draft('must not send') },
+      ],
+      edges: [
+        { from: 't', to: 'gate' },
+        { from: 'gate', to: 'send' },
+      ],
+    };
+    const ran: string[] = [];
+    const res = await walkGraph(graph, {
+      evaluate: () => true,
+      runAction: async (a) => {
+        if (a.type === 'filter') return { status: 'skipped', stop: true };
+        ran.push((a.config as { instruction: string }).instruction);
+        return { status: 'ok' };
+      },
+    });
+    expect(ran).toEqual([]);
+    expect(res.steps.map((s) => s.nodeId)).toEqual(['gate']);
+    expect(res.status).toBe('completed');
+  });
+
+  it('continues past a filter that does not stop', async () => {
+    const graph: WorkflowGraph = {
+      nodes: [
+        { id: 't', kind: 'trigger' },
+        {
+          id: 'gate',
+          kind: 'action',
+          action: { type: 'filter', config: { field: 'lead.score', operator: 'gte', value: 80 } },
+        },
+        { id: 'send', kind: 'action', action: draft('ok to send') },
+      ],
+      edges: [
+        { from: 't', to: 'gate' },
+        { from: 'gate', to: 'send' },
+      ],
+    };
+    const ran: string[] = [];
+    const res = await walkGraph(graph, {
+      evaluate: () => true,
+      runAction: async (a) => {
+        if (a.type === 'filter') return { status: 'ok' };
+        ran.push((a.config as { instruction: string }).instruction);
+        return { status: 'ok' };
+      },
+    });
+    expect(ran).toEqual(['ok to send']);
+    expect(res.steps.map((s) => s.nodeId)).toEqual(['gate', 'send']);
+  });
+
+  it('stop on one fan-out branch does not block a sibling branch', async () => {
+    const graph: WorkflowGraph = {
+      nodes: [
+        { id: 't', kind: 'trigger' },
+        {
+          id: 'gate',
+          kind: 'action',
+          action: { type: 'filter', config: { field: 'lead.score', operator: 'gte', value: 80 } },
+        },
+        { id: 'blocked', kind: 'action', action: draft('blocked') },
+        { id: 'sibling', kind: 'action', action: draft('sibling') },
+      ],
+      edges: [
+        { from: 't', to: 'gate' },
+        { from: 't', to: 'sibling' },
+        { from: 'gate', to: 'blocked' },
+      ],
+    };
+    const ran: string[] = [];
+    await walkGraph(graph, {
+      evaluate: () => true,
+      runAction: async (a) => {
+        if (a.type === 'filter') return { status: 'skipped', stop: true };
+        ran.push((a.config as { instruction: string }).instruction);
+        return { status: 'ok' };
+      },
+    });
+    expect(ran).toEqual(['sibling']);
+  });
+});
