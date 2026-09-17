@@ -12,7 +12,8 @@
  * Semantics:
  *   - trigger node: no step; follow all out-edges.
  *   - action node : run it, record an action step, follow all out-edges
- *                   (sequence / fan-out).
+ *                   (sequence / fan-out) unless the action returns `stop`
+ *                   (filter miss / delay halt — same contract as linear mode).
  *   - condition   : evaluate; record a condition step (detail carries the taken
  *                   branch); follow out-edges whose `branch` matches the result
  *                   (an unlabeled edge out of a condition is followed always —
@@ -29,6 +30,11 @@ export type GraphStepStatus = 'ok' | 'failed' | 'skipped';
 export interface GraphActionResult {
   status: GraphStepStatus;
   detail?: Record<string, unknown> | null;
+  /**
+   * When true, do not walk this node's outgoing edges. Mirrors the linear
+   * executor's `result.stop` gate (filter condition not met, delay honesty).
+   */
+  stop?: boolean;
 }
 
 export interface GraphWalkStep {
@@ -99,7 +105,12 @@ export async function walkGraph(
         actionType: node.action.type,
         detail: result.detail ?? null,
       });
-      for (const e of edges) queue.push(e.to);
+      // Fail-closed: a stopping action (filter miss, unimplemented delay)
+      // must not enqueue downstream nodes. Linear mode already honors this;
+      // skipping it here scheduled auto-sends the filter was meant to block.
+      if (!result.stop) {
+        for (const e of edges) queue.push(e.to);
+      }
       continue;
     }
 
