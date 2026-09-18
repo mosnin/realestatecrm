@@ -168,7 +168,7 @@ describe('POST /api/broker/join — auth and rate limit', () => {
     expect(insertCalls).toEqual([]);
   });
 
-  it('returns requireAuth 403 before rate-limit so an offboarded user cannot rejoin via code', async () => {
+  it('returns requireAuth 403 before rate-limit so a blocked session cannot reach join-code lookup', async () => {
     requireAuthMock.mockResolvedValue(
       NextResponse.json(
         { error: 'Your access has been revoked by your brokerage.', code: 'offboarded' },
@@ -223,6 +223,7 @@ describe('POST /api/broker/join — code validation', () => {
 
     const res = await POST(req({ code: '  acme-1  ' }));
     expect(res.status).toBe(201);
+    expect(eqCalls.find((c) => c.table === 'User' && c.column === 'clerkId')?.value).toBe('clerk_joiner');
     expect(eqCalls.find((c) => c.table === 'Brokerage' && c.column === 'joinCode')?.value).toBe('ACME-1');
   });
 });
@@ -281,6 +282,12 @@ describe('POST /api/broker/join — membership, deny-list, seats', () => {
     expect(insertCalls.find((c) => c.table === 'BrokerageMembership')).toBeUndefined();
     expect(checkSeatCapacityMock).not.toHaveBeenCalled();
     expect(fromCalls).not.toContain('BrokerageRemoval');
+    expect(
+      eqCalls.filter((c) => c.table === 'BrokerageMembership' && c.column === 'brokerageId').map((c) => c.value),
+    ).toEqual(['brk_1']);
+    expect(
+      eqCalls.filter((c) => c.table === 'BrokerageMembership' && c.column === 'userId').map((c) => c.value),
+    ).toEqual(['u_joiner']);
   });
 
   it('403s a removed user and does not recreate the membership', async () => {

@@ -203,7 +203,10 @@ describe('POST /api/broker/invite — pending cap, member, seats', () => {
     expect(eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'brokerageId').map((c) => c.value)).toEqual([
       'brk_1',
     ]);
-    expect(gtCalls.some((c) => c.table === 'Invitation' && c.column === 'expiresAt')).toBe(true);
+    expect(eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'status').map((c) => c.value)).toEqual([
+      'pending',
+    ]);
+    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt')).toHaveLength(1);
     expect(insertCalls.find((c) => c.table === 'Invitation')).toBeUndefined();
   });
 
@@ -221,6 +224,9 @@ describe('POST /api/broker/invite — pending cap, member, seats', () => {
     expect(
       eqCalls.filter((c) => c.table === 'BrokerageMembership' && c.column === 'brokerageId').map((c) => c.value),
     ).toEqual(['brk_1']);
+    expect(
+      eqCalls.filter((c) => c.table === 'BrokerageMembership' && c.column === 'userId').map((c) => c.value),
+    ).toEqual(['u_member']);
     expect(insertCalls.find((c) => c.table === 'Invitation')).toBeUndefined();
     expect(checkSeatCapacityMock).not.toHaveBeenCalled();
   });
@@ -253,7 +259,11 @@ describe('POST /api/broker/invite — pending cap, member, seats', () => {
         inviterName: 'Pat Owner',
       }),
     );
-    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt').length).toBeGreaterThanOrEqual(2);
+    expect(eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'status').map((c) => c.value)).toEqual([
+      'pending',
+      'pending',
+    ]);
+    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt')).toHaveLength(2);
   });
 
   it('creates a new invite when the only matching pending row is expired (lookup miss)', async () => {
@@ -277,6 +287,11 @@ describe('POST /api/broker/invite — pending cap, member, seats', () => {
       roleToAssign: 'realtor_member',
       invitedById: 'u_owner',
     });
+    expect(eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'status').map((c) => c.value)).toEqual([
+      'pending',
+      'pending',
+    ]);
+    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt')).toHaveLength(2);
   });
 
   it('402s when a genuinely new invite would exceed the seat cap', async () => {
@@ -431,6 +446,17 @@ describe('POST /api/broker/invite/bulk — batch gates', () => {
     expect(res.status).toBe(402);
     expect(checkSeatCapacityMock).toHaveBeenCalledWith('brk_1', 1);
     expect(insertCalls.find((c) => c.table === 'Invitation')).toBeUndefined();
+    expect(
+      eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'brokerageId').map((c) => c.value),
+    ).toEqual(['brk_1', 'brk_1']);
+    expect(eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'status').map((c) => c.value)).toEqual([
+      'pending',
+      'pending',
+    ]);
+    expect(
+      eqCalls.filter((c) => c.table === 'BrokerageMembership' && c.column === 'brokerageId').map((c) => c.value),
+    ).toEqual(['brk_1']);
+    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt')).toHaveLength(2);
   });
 
   it('records a per-row error when a non-owner tries to invite an admin', async () => {
@@ -476,7 +502,12 @@ describe('POST /api/broker/invite/bulk — batch gates', () => {
       roleToAssign: 'realtor_member',
       invitedById: 'u_owner',
     });
-    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt').length).toBeGreaterThanOrEqual(2);
+    expect(eqCalls.filter((c) => c.table === 'Invitation' && c.column === 'status').map((c) => c.value)).toEqual([
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    expect(gtCalls.filter((c) => c.table === 'Invitation' && c.column === 'expiresAt')).toHaveLength(3);
     expect(sendBrokerageInvitationMock).toHaveBeenCalledWith(
       expect.objectContaining({ toEmail: 'fresh@acme.com', token: 'tok_bulk' }),
     );
