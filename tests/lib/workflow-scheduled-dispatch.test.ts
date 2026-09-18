@@ -296,6 +296,25 @@ describe('executeAction: schedule_message', () => {
     );
     expect(scheduledInsert()!.recipientContactId).toBe('lead-9');
   });
+
+  it('persists resolved {{lead.*}} tokens so auto-send cannot ship the template', async () => {
+    const action: WorkflowAction = {
+      type: 'schedule_message',
+      config: {
+        channel: 'sms',
+        instruction: 'Hi {{lead.name}} / {{lead.firstName}}, your tour is confirmed',
+        delayMinutes: 0,
+      },
+    };
+    const result = await executeAction(
+      action,
+      { contact: { id: 'contact-1', name: 'Jane Smith' } },
+      { spaceId: 'space-1', autonomy: 'auto' },
+    );
+    expect(result.status).toBe('ok');
+    expect(scheduledInsert()!.instruction).toBe('Hi Jane Smith / Jane, your tour is confirmed');
+    expect(sendSMSMock).not.toHaveBeenCalled();
+  });
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -394,6 +413,28 @@ describe('dispatchDueScheduledMessages: autonomy enforcement', () => {
     expect(updates[1].status).toBe('sent');
     expect((updates[1].detail as Record<string, unknown>).deliveredTo).toBe(CONTACT.phone);
     expect(summary).toMatchObject({ sent: 1, drafted: 0, deferred: 0, failed: 0, skipped: 0 });
+  });
+
+  it("'auto' interpolates leftover {{lead.*}} tokens against the contact before send", async () => {
+    contactRow.value = { ...CONTACT, name: 'Jane Smith' };
+    dueRows.value = [
+      {
+        id: 'sm-3-tokens',
+        spaceId: 'space-1',
+        channel: 'sms',
+        recipientContactId: 'contact-1',
+        instruction: 'Hi {{lead.firstName}}, tour is at 3. Unknown {{lead.missing}} stays.',
+        autonomy: 'auto',
+      },
+    ];
+
+    await dispatchDueScheduledMessages();
+
+    expect(sendSMSMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: 'Hi Jane, tour is at 3. Unknown {{lead.missing}} stays.',
+      }),
+    );
   });
 
   it("'auto' at/over the recent-send cap → claim RELEASED back to 'pending', NOT sent (deferred)", async () => {

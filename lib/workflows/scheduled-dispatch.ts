@@ -65,6 +65,7 @@ import { notifyDraftReady, notifyAutoSend } from '@/lib/notify';
 import type { InboxChannel } from '@/lib/types';
 import type { WorkflowAutonomy } from './schema';
 import { unscoped } from '@/lib/supabase-guard';
+import { resolveTokens } from '@/lib/workflows/actions';
 import { tenantTable } from '@/lib/tenant-db';
 
 
@@ -280,7 +281,12 @@ async function processAuto(
   // instruction itself IS the message body — a workflow set to autonomy='auto'
   // opts into sending the instruction's text. (Drafting via the agent is the
   // 'draft'/'notify' posture; 'auto' is the deliberate no-tap path.)
-  const body = row.instruction;
+  //
+  // Resolve leftover {{lead.*}} tokens against the contact we just loaded.
+  // runScheduleMessage should already have interpolated at persist time; this
+  // catch-up covers rows queued before that fix, and drip steps that stored
+  // raw templates. Unknown tokens stay literal (resolveTokens identity).
+  const body = resolveTokens(row.instruction, { lead: contact, contact });
   let deliveredTo: string | null = null;
   let deliveryVia: string | null = null;
 
