@@ -66,6 +66,29 @@ export interface WorkflowContext {
 }
 
 /**
+ * TokenPicker offers {{lead.firstName}} / {{lead.lastName}}, but Contact rows
+ * only store a single `name`. Derive those fields from `name` when the entity
+ * does not already have them, so interpolation matches what the builder inserts.
+ */
+function enrichLeadFields(entity: Record<string, unknown>): Record<string, unknown> {
+  const existingFirst = typeof entity.firstName === 'string' ? entity.firstName.trim() : '';
+  const existingLast = typeof entity.lastName === 'string' ? entity.lastName.trim() : '';
+  if (existingFirst && existingLast) return entity;
+
+  const name = typeof entity.name === 'string' ? entity.name.trim() : '';
+  if (!name) return entity;
+
+  const parts = name.split(/\s+/).filter(Boolean);
+  const firstName = existingFirst || parts[0] || '';
+  const lastName = existingLast || (parts.length > 1 ? parts.slice(1).join(' ') : '');
+  return {
+    ...entity,
+    ...(firstName ? { firstName } : {}),
+    ...(lastName ? { lastName } : {}),
+  };
+}
+
+/**
  * The outcome of one action, persisted verbatim into a WorkflowRunStep.
  *   - ok      — the effect ran (or was recorded) successfully.
  *   - failed  — the effect was attempted and errored.
@@ -133,7 +156,7 @@ function sanitizeInterpolatedValue(value: string): string {
  * whitespace collapsed) — without truncating, so full-length data (webhook
  * payloads, formatter/variable values, long notes) survives interpolation.
  */
-function resolveTokens(template: string, context: WorkflowContext): string {
+export function resolveTokens(template: string, context: WorkflowContext): string {
   return template.replace(/\{\{([^}]+)\}\}/g, (_match, path: string) => {
     const parts = path.trim().split('.');
     if (parts.length < 2) return _match;
@@ -144,7 +167,7 @@ function resolveTokens(template: string, context: WorkflowContext): string {
     let value: unknown = undefined;
 
     if (ns === 'lead') {
-      value = resolveField(context.lead ?? context.contact ?? {}, rest);
+      value = resolveField(enrichLeadFields(context.lead ?? context.contact ?? {}), rest);
     } else if (ns === 'trigger') {
       value = resolveField(context.event ?? {}, rest);
     } else if (/^step\d+$/.test(ns)) {
@@ -330,6 +353,12 @@ async function runCreateTask(
  * a plain text pointer the dispatcher resolves at send time. A row with no
  * recipient is still scheduled — the dispatcher will draft/skip rather than
  * mis-send.
+ *
+ * Tokens ({{lead.name}}, {{trigger.*}}, …) MUST be resolved here: processAuto
+ * sends `instruction` as the outbound body, and send-time context has no
+ * trigger/step/formatter data. Sibling actions (draft_message, run_chippi)
+ * already call resolveTokens; skipping it here shipped literal "{{lead.name}}"
+ * to clients on autonomy=auto.
  */
 async function runScheduleMessage(
   action: Extract<WorkflowAction, { type: 'schedule_message' }>,
@@ -337,6 +366,7 @@ async function runScheduleMessage(
   opts: ExecuteActionOptions,
 ): Promise<ActionStepResult> {
   const { channel, instruction, delayMinutes } = action.config;
+  const resolvedInstruction = resolveTokens(instruction, context);
   const sendAt = new Date(Date.now() + delayMinutes * 60_000).toISOString();
   const recipientContactId = resolveContactId(context);
   const scheduledMessageId = crypto.randomUUID();
@@ -349,7 +379,7 @@ async function runScheduleMessage(
     runId: opts.runId ?? null,
     channel,
     recipientContactId,
-    instruction,
+    instruction: resolvedInstruction,
     sendAt,
     autonomy: opts.autonomy,
     status: 'pending',
