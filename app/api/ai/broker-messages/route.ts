@@ -19,10 +19,12 @@ import { supabase } from '@/lib/supabase';
 import { resolveBrokerContext } from '@/lib/agent/broker-context';
 import { getAuthorizedBrokerConversation } from '@/lib/chat/broker-conversation-auth';
 import { checkRateLimit } from '@/lib/rate-limit';
+import {
+  chronologicalFromNewestFirst,
+  CONVERSATION_TRANSCRIPT_WINDOW,
+} from '@/lib/chat/recent-message-window';
 
 export const runtime = 'nodejs';
-
-const MESSAGE_LIMIT = 50;
 
 export async function GET(req: NextRequest) {
   try {
@@ -58,14 +60,14 @@ export async function GET(req: NextRequest) {
       // Defense-in-depth: BrokerMessage carries brokerageId too. Keep child
       // rows scoped to the verified brokerage, not just the conversation id.
       .eq('brokerageId', brokerCtx.brokerage.id)
-      .order('createdAt', { ascending: true })
-      .limit(MESSAGE_LIMIT);
+      .order('createdAt', { ascending: false })
+      .limit(CONVERSATION_TRANSCRIPT_WINDOW);
     if (error) {
       console.error('[broker-messages] Message lookup failed:', error);
       return NextResponse.json({ error: 'Failed to load messages' }, { status: 500 });
     }
 
-    return NextResponse.json(data ?? []);
+    return NextResponse.json(chronologicalFromNewestFirst(data ?? []));
   } catch (err) {
     console.error('[broker-messages] GET error:', err);
     return NextResponse.json({ error: 'Server error' }, { status: 500 });

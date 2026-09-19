@@ -4,8 +4,10 @@ import { supabase } from '@/lib/supabase';
 import { tenantTable } from '@/lib/tenant-db';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { getAuthorizedRealtorConversation } from '@/lib/chat/realtor-conversation-auth';
-
-const MESSAGE_LIMIT = 50;
+import {
+  chronologicalFromNewestFirst,
+  CONVERSATION_TRANSCRIPT_WINDOW,
+} from '@/lib/chat/recent-message-window';
 
 export async function GET(req: NextRequest) {
   try {
@@ -39,14 +41,14 @@ export async function GET(req: NextRequest) {
     })
       .select('id, role, content, blocks, createdAt')
       .eq('conversationId', conversationId)
-      .order('createdAt', { ascending: true })
-      .limit(MESSAGE_LIMIT);
+      .order('createdAt', { ascending: false })
+      .limit(CONVERSATION_TRANSCRIPT_WINDOW);
     if (error) {
       console.error('[messages] Message lookup failed:', error);
       return NextResponse.json({ error: 'Failed to load messages' }, { status: 500 });
     }
 
-    return NextResponse.json(data ?? []);
+    return NextResponse.json(chronologicalFromNewestFirst(data ?? []));
   } catch (err) {
     console.error('[messages] GET error:', err);
     return NextResponse.json({ error: 'Server error' }, { status: 500 });

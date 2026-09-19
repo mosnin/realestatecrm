@@ -4,6 +4,10 @@ import { getBrokerMemberContext } from '@/lib/permissions';
 import { ChippiWorkspace } from '@/components/chippi/chippi-workspace';
 import type { ChatConversation } from '@/lib/types';
 import type { MessageBlock } from '@/lib/ai-tools/blocks';
+import {
+  chronologicalFromNewestFirst,
+  CONVERSATION_TRANSCRIPT_WINDOW,
+} from '@/lib/chat/recent-message-window';
 
 /** Canonical brokerage Chippi chat. The brokerage default lives at Today. */
 export const dynamic = 'force-dynamic';
@@ -62,13 +66,15 @@ export default async function BrokerChippiPage({
         .select('role, content, blocks')
         .eq('brokerageId', ctx.brokerage.id)
         .eq('conversationId', urlConversationId)
-        .order('createdAt', { ascending: true })
-        .limit(50);
-      initialMessages = ((msgData ?? []) as {
-        role: string;
-        content: string;
-        blocks: MessageBlock[] | null;
-      }[]).map((message) => ({
+        .order('createdAt', { ascending: false })
+        .limit(CONVERSATION_TRANSCRIPT_WINDOW);
+      initialMessages = chronologicalFromNewestFirst(
+        (msgData ?? []) as {
+          role: string;
+          content: string;
+          blocks: MessageBlock[] | null;
+        }[],
+      ).map((message) => ({
         role: message.role as 'user' | 'assistant',
         content: message.content,
         blocks: message.blocks,

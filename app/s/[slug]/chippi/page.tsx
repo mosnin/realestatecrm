@@ -14,6 +14,10 @@ import {
   isRealtorConversation,
   RESERVED_TITLE_LIKE_PATTERNS,
 } from '@/lib/chat/conversation-access';
+import {
+  chronologicalFromNewestFirst,
+  CONVERSATION_TRANSCRIPT_WINDOW,
+} from '@/lib/chat/recent-message-window';
 
 // Force dynamic rendering — the page reads searchParams to pick which
 // conversation to hydrate, and we need a fresh server render on every
@@ -99,9 +103,11 @@ export default async function ChippiPage({
           .select('role, content, blocks')
           .eq('spaceId', space.id)
           .eq('conversationId', targetConvId)
-          .order('createdAt', { ascending: true })
-          .limit(50);
-        initialMessages = ((msgData ?? []) as { role: string; content: string; blocks: MessageBlock[] | null }[]).map((m) => ({
+          .order('createdAt', { ascending: false })
+          .limit(CONVERSATION_TRANSCRIPT_WINDOW);
+        initialMessages = chronologicalFromNewestFirst(
+          (msgData ?? []) as { role: string; content: string; blocks: MessageBlock[] | null }[],
+        ).map((m) => ({
           role: m.role as 'user' | 'assistant',
           content: m.content,
           blocks: m.blocks,
