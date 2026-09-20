@@ -298,7 +298,7 @@ async function trySendFirstTouch(args: {
     { channel, subject, content },
     { name: (contact.name ?? '').trim() || 'there', email: contact.email, phone: contact.phone },
     space.name,
-    { spaceId, userId: clerkId },
+    { spaceId, userId: clerkId, contactId, category },
   );
 
   if (!delivery.sent) {

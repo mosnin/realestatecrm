@@ -79,11 +79,60 @@ export interface ContactPayload {
  * connect; absent either, we fall back to Resend.
  */
 export interface SendDraftOptions {
-  /** Space ID — scopes the IntegrationConnection lookup. */
+  /** Space ID — scopes the IntegrationConnection lookup AND the TCPA gate. */
   spaceId?: string;
   /** Clerk userId of the realtor who approved the draft. Becomes the
    *  Composio entity id for the OAuth lookup. */
   userId?: string;
+  /** Optional contact id for the compliance audit trail. */
+  contactId?: string | null;
+  /**
+   * Consumer send category for the compliance gate. Defaults to the stricter
+   * 'marketing' so an unclassified draft cannot skip consent. Callers that
+   * already proved transactional (e.g. inbound first-touch) MUST pass it.
+   */
+  category?: 'transactional' | 'marketing';
+}
+
+/**
+ * TCPA gate for a consumer email/SMS leaving via sendDraft. sendSMS and
+ * sendEmailFromCRM already run this inside their transports; sendDraft used
+ * to talk to Telnyx/Resend/Gmail directly and bypassed STOP/consent/quiet
+ * hours — so Approve on a draft after the contact replied STOP still sent.
+ */
+async function gateConsumerSend(
+  channel: 'email' | 'sms',
+  address: string,
+  options: SendDraftOptions,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!options.spaceId) {
+    return {
+      ok: false,
+      error: 'Consumer send without spaceId — the compliance gate cannot run.',
+    };
+  }
+  const { checkSendAllowed } = await import('@/lib/messaging/compliance');
+  const decision = await checkSendAllowed({
+    spaceId: options.spaceId,
+    channel,
+    address,
+    audience: 'consumer',
+    category: options.category ?? 'marketing',
+    contactId: options.contactId ?? null,
+  });
+  if (!decision.allowed) {
+    logger.warn('[delivery] blocked by compliance gate', {
+      reason: decision.reason,
+      detail: decision.detail,
+      spaceId: options.spaceId,
+      channel,
+    });
+    return {
+      ok: false,
+      error: `Blocked because ${decision.reason ?? 'messaging rules'}: ${decision.detail ?? 'this message was not sent.'}`,
+    };
+  }
+  return { ok: true };
 }
 
 // ─── Inbox-connect: send as the realtor via Composio ──────────────────────────
@@ -254,6 +303,7 @@ async function fallbackToResend(
 async function deliverSms(
   draft: DraftPayload,
   contact: ContactPayload,
+  options: SendDraftOptions,
 ): Promise<DeliveryResult> {
   const apiKey = process.env.TELNYX_API_KEY;
   const fromNumber = process.env.TELNYX_FROM_NUMBER;
@@ -272,6 +322,17 @@ async function deliverSms(
     return { sent: false, method: 'sms', error: 'Contact phone is not a valid number' };
   }
 
+  const gate = await gateConsumerSend('sms', contact.phone, options);
+  if (!gate.ok) return { sent: false, method: 'sms', error: gate.error };
+
+  // Marketing SMS must carry the STOP disclosure. Transactional (the guest
+  // asked for this) skips it — same rule as sendSMS.
+  let text = draft.content;
+  if ((options.category ?? 'marketing') === 'marketing') {
+    const { withOptOutFooter } = await import('@/lib/messaging/compliance');
+    text = withOptOutFooter(draft.content);
+  }
+
   try {
     const res = await fetch('https://api.telnyx.com/v2/messages', {
       method: 'POST',
@@ -282,7 +343,7 @@ async function deliverSms(
       body: JSON.stringify({
         from: fromNumber,
         to: toNumber,
-        text: draft.content,
+        text,
       }),
     });
 
@@ -332,6 +393,12 @@ export async function sendDraft(
 ): Promise<DeliveryResult> {
   switch (draft.channel) {
     case 'email': {
+      if (!contact.email) {
+        return { sent: false, method: 'email', error: 'Contact has no email address' };
+      }
+      const gate = await gateConsumerSend('email', contact.email, options);
+      if (!gate.ok) return { sent: false, method: 'email', error: gate.error };
+
       // Try the realtor's connected inbox first. The point of inbox-connect
       // is "every email looks like it came from the realtor, on their
       // domain, with their reply-to" — that semantic is preserved across
@@ -367,7 +434,7 @@ export async function sendDraft(
       return deliverEmail(draft, contact, fromName);
     }
     case 'sms':
-      return deliverSms(draft, contact);
+      return deliverSms(draft, contact, options);
     case 'note':
       // Notes are internal — no external delivery; mark as sent immediately
       return { sent: true, method: 'note' };
