@@ -56,6 +56,14 @@ const { loggerMock } = vi.hoisted(() => ({
 }));
 vi.mock('@/lib/logger', () => ({ logger: loggerMock }));
 
+const { checkSendAllowedMock } = vi.hoisted(() => ({
+  checkSendAllowedMock: vi.fn(async () => ({ allowed: true })),
+}));
+vi.mock('@/lib/messaging/compliance', () => ({
+  checkSendAllowed: checkSendAllowedMock,
+  withOptOutFooter: (body: string) => body,
+}));
+
 // ── Resend mock ─────────────────────────────────────────────────────────────
 // delivery.ts imports `import { Resend } from 'resend'` and calls
 // `new Resend(key).emails.send(...)`. Mock the class so `send` is observable.
@@ -79,6 +87,7 @@ beforeEach(() => {
   composioConfiguredMock.mockReset().mockReturnValue(true);
   executeToolForEntityMock.mockReset().mockResolvedValue({ successful: true });
   resendSendMock.mockReset().mockResolvedValue({ data: { id: 're_1' }, error: null });
+  checkSendAllowedMock.mockReset().mockResolvedValue({ allowed: true });
   loggerMock.error.mockClear();
   loggerMock.warn.mockClear();
   loggerMock.info.mockClear();
@@ -174,6 +183,24 @@ describe('sendDraft — both paths fail', () => {
     expect(res.error).toContain('not_configured');
     expect(res.error).toContain('Composio 503 upstream');
     // We never attempted a Resend send when the key was missing.
+    expect(resendSendMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('sendDraft — compliance gate blocks before inbox or Resend', () => {
+  it('does not email an opted-out address via Gmail or Resend', async () => {
+    inboxRows = [{ toolkit: 'gmail' }];
+    checkSendAllowedMock.mockResolvedValueOnce({
+      allowed: false,
+      reason: 'suppressed',
+      detail: 'Recipient opted out of messages from this workspace.',
+    });
+
+    const res = await sendDraft(draft, contact, 'Jane Realty', OPTS);
+
+    expect(res.sent).toBe(false);
+    expect(res.error).toContain('Blocked because suppressed');
+    expect(executeToolForEntityMock).not.toHaveBeenCalled();
     expect(resendSendMock).not.toHaveBeenCalled();
   });
 });

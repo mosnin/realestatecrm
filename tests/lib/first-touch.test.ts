@@ -233,7 +233,7 @@ describe('fireFirstTouch', () => {
       }),
       expect.objectContaining({ name: 'Jane Doe', email: 'jane@example.com' }),
       'Acme Realty',
-      { spaceId: 'space_1', userId: 'clerk_owner' },
+      { spaceId: 'space_1', userId: 'clerk_owner', contactId: 'c_1', category: 'transactional' },
     );
 
     const draftUpdate = updates.find((u) => u.table === 'AgentDraft');
