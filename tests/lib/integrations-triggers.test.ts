@@ -61,6 +61,25 @@ vi.mock('@/lib/inbox', () => ({
   recordInboundMessage: recordInboundMessageMock,
 }));
 
+const { suppressAddressMock, unsuppressAddressMock } = vi.hoisted(() => ({
+  suppressAddressMock: vi.fn(async () => true),
+  unsuppressAddressMock: vi.fn(async () => true),
+}));
+vi.mock('@/lib/messaging/compliance', () => ({
+  isStopKeyword: (body: string) => {
+    const t = (body ?? '').trim().toLowerCase().replace(/[.!?,;:]+$/g, '');
+    return new Set([
+      'stop', 'stopall', 'unsubscribe', 'cancel', 'end', 'quit', 'optout', 'opt-out', 'revoke',
+    ]).has(t);
+  },
+  isStartKeyword: (body: string) => {
+    const t = (body ?? '').trim().toLowerCase().replace(/[.!?,;:]+$/g, '');
+    return new Set(['start', 'unstop', 'yes', 'optin', 'opt-in', 'subscribe']).has(t);
+  },
+  suppressAddress: suppressAddressMock,
+  unsuppressAddress: unsuppressAddressMock,
+}));
+
 // ── Supabase mock — captures upsert/delete/select on IntegrationTrigger
 
 type Terminal = { data: unknown; error: unknown };
@@ -136,6 +155,8 @@ beforeEach(() => {
   syncCalendarEventToTourMock.mockResolvedValue({ action: 'noop' });
   recordInboundMessageMock.mockReset();
   recordInboundMessageMock.mockResolvedValue({ threadId: 'thread_1', messageId: 'msg_1', deduped: false });
+  suppressAddressMock.mockReset().mockResolvedValue(true);
+  unsuppressAddressMock.mockReset().mockResolvedValue(true);
   supabaseState.terminal = { data: null, error: null };
   supabaseState.calls = [];
 });
@@ -606,7 +627,11 @@ async function restoreDefaultSupabaseFrom() {
 }
 
 describe('captureInboundEmail', () => {
-  beforeEach(restoreDefaultSupabaseFrom);
+  beforeEach(async () => {
+    await restoreDefaultSupabaseFrom();
+    suppressAddressMock.mockReset().mockResolvedValue(true);
+    unsuppressAddressMock.mockReset().mockResolvedValue(true);
+  });
 
   // Point the Contact lookup (the only supabase call in the capture path) at a
   // matched / unmatched contact via the shared terminal.
@@ -728,6 +753,48 @@ describe('captureInboundEmail', () => {
     expect(outcome).toBe('error');
   });
 
+  it('suppresses the sender and returns opted_out when the body is STOP', async () => {
+    contactFound('contact-9');
+    const outcome = await captureInboundEmail({
+      triggerSlug: 'GMAIL_NEW_GMAIL_MESSAGE',
+      connection: freshConnection(),
+      payload: { from: 'sarah@example.com', snippet: 'STOP', message_id: 'gmail_stop_1' },
+    });
+    expect(outcome).toBe('opted_out');
+    expect(suppressAddressMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spaceId: 'space-1',
+        channel: 'email',
+        address: 'sarah@example.com',
+        reason: 'stop_keyword',
+        contactId: 'contact-9',
+      }),
+    );
+    expect(recordInboundMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contactId: 'contact-9',
+        body: 'STOP',
+        metadata: expect.objectContaining({ optOut: true }),
+      }),
+    );
+  });
+
+  it('clears suppression when the body is START and still records the reply', async () => {
+    contactFound('contact-9');
+    const outcome = await captureInboundEmail({
+      triggerSlug: 'GMAIL_NEW_GMAIL_MESSAGE',
+      connection: freshConnection(),
+      payload: { from: 'sarah@example.com', snippet: 'START', message_id: 'gmail_start_1' },
+    });
+    expect(outcome).toBe('recorded');
+    expect(unsuppressAddressMock).toHaveBeenCalledWith({
+      spaceId: 'space-1',
+      channel: 'email',
+      address: 'sarah@example.com',
+    });
+    expect(suppressAddressMock).not.toHaveBeenCalled();
+  });
+
   it('reads Outlook sender/body field names + V3-nested payloads', async () => {
     contactFound('contact-9');
     await captureInboundEmail({
@@ -750,7 +817,11 @@ describe('captureInboundEmail', () => {
 // ─── dispatchTrigger → inbound-email capture wiring ──────────────────────────
 
 describe('dispatchTrigger — inbound email capture wiring', () => {
-  beforeEach(restoreDefaultSupabaseFrom);
+  beforeEach(async () => {
+    await restoreDefaultSupabaseFrom();
+    suppressAddressMock.mockReset().mockResolvedValue(true);
+    unsuppressAddressMock.mockReset().mockResolvedValue(true);
+  });
 
   it('captures the inbound email AND still DRAFTs when the sender matches', async () => {
     // The single supabase call in dispatch's email path is the Contact lookup.
@@ -794,6 +865,18 @@ describe('dispatchTrigger — inbound email capture wiring', () => {
     });
     expect(result.dispatched).toBe('DRAFT');
     expect(fireRoutineRunMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not DRAFT when the inbound email is a STOP opt-out', async () => {
+    supabaseState.terminal = { data: { id: 'contact-9' }, error: null };
+    const result = await dispatchTrigger({
+      triggerSlug: 'GMAIL_NEW_GMAIL_MESSAGE',
+      connection: freshConnection(),
+      payload: { from: 'sarah@example.com', subject: 'Please stop', snippet: 'unsubscribe', message_id: 'm-stop' },
+    });
+    expect(result).toEqual({ dispatched: 'noop', reason: 'opted_out', workflowsRan: 0 });
+    expect(fireRoutineRunMock).not.toHaveBeenCalled();
+    expect(suppressAddressMock).toHaveBeenCalled();
   });
 
   it('does NOT attempt an email capture for a non-email slug', async () => {

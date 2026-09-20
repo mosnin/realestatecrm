@@ -41,6 +41,12 @@ import { syncCalendarEventToTour } from '@/lib/calendar/tour-sync';
 import { recordInboundMessage } from '@/lib/inbox';
 import { normalizeEmail } from '@/lib/contact-dedup';
 import { runWorkflowsForEvent } from '@/lib/workflows/executor';
+import {
+  isStopKeyword,
+  isStartKeyword,
+  suppressAddress,
+  unsuppressAddress,
+} from '@/lib/messaging/compliance';
 import type { CalendarProvider } from '@/lib/calendar/mirror';
 import type { IntegrationConnectionRow } from './connections';
 
@@ -1140,6 +1146,7 @@ export type InboundCaptureOutcome =
   | 'no_contact'
   | 'no_sender'
   | 'not_email'
+  | 'opted_out'
   | 'error';
 
 /**
@@ -1186,6 +1193,55 @@ export async function captureInboundEmail(args: {
       return 'no_contact';
     }
 
+    const messageBody = body ?? '';
+
+    // TCPA: the live inbound-email path is Composio (Gmail/Outlook), not
+    // POST /api/agent/inbound. A lone STOP/unsubscribe must suppress the
+    // address here or later Approve/auto-send still reaches them.
+    if (isStopKeyword(messageBody)) {
+      const ok = await suppressAddress({
+        spaceId: args.connection.spaceId,
+        channel: 'email',
+        address: senderEmail,
+        reason: 'stop_keyword',
+        sourceText: messageBody.slice(0, 200),
+        contactId,
+      });
+      if (!ok) {
+        logger.error('[integrations.triggers] STOP received but suppression write FAILED', {
+          slug: args.triggerSlug,
+          connectionId: args.connection.id,
+          contactId,
+        });
+      }
+      try {
+        await recordInboundMessage({
+          spaceId: args.connection.spaceId,
+          contactId,
+          channel: 'email',
+          subject: subject ?? null,
+          body: messageBody,
+          externalId: messageId,
+          metadata: { from, triggerSlug: args.triggerSlug, optOut: true },
+        });
+      } catch (err) {
+        logger.error(
+          '[integrations.triggers] inbound STOP inbox record failed (non-fatal)',
+          { slug: args.triggerSlug, connectionId: args.connection.id, contactId },
+          err,
+        );
+      }
+      return 'opted_out';
+    }
+
+    if (isStartKeyword(messageBody)) {
+      await unsuppressAddress({
+        spaceId: args.connection.spaceId,
+        channel: 'email',
+        address: senderEmail,
+      });
+    }
+
     const result = await recordInboundMessage({
       spaceId: args.connection.spaceId,
       contactId,
@@ -1193,7 +1249,7 @@ export async function captureInboundEmail(args: {
       subject: subject ?? null,
       // recordInbound requires a string body; an email with neither full body
       // nor snippet still threads (the subject carries the signal).
-      body: body ?? '',
+      body: messageBody,
       externalId: messageId,
       metadata: { from, triggerSlug: args.triggerSlug },
     });
@@ -1323,13 +1379,20 @@ export async function dispatchTrigger(args: {
   // space) and records the message on the contact's thread, so the inbox shows
   // the inbound that prompted Chippi's draft. Best-effort by contract: it never
   // throws, no-ops for non-email slugs, and skips silently for an unknown
-  // sender — the DRAFT dispatch fires regardless of the capture outcome.
+  // sender — the DRAFT dispatch fires unless the sender opted out (STOP).
   if (INBOUND_EMAIL_SLUGS.has(args.triggerSlug)) {
-    await captureInboundEmail({
+    const capture = await captureInboundEmail({
       triggerSlug: args.triggerSlug,
       connection: args.connection,
       payload: args.payload,
     });
+    if (capture === 'opted_out') {
+      logger.info('[integrations.triggers] inbound STOP — skipping draft and workflows', {
+        slug: args.triggerSlug,
+        connectionId: args.connection.id,
+      });
+      return { dispatched: 'noop', reason: 'opted_out', workflowsRan: 0 };
+    }
   }
 
   // Workflow dispatch — fire-and-forget, AFTER the inbound captures/sync above
