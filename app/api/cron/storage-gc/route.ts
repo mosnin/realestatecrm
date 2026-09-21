@@ -28,8 +28,12 @@ import {
   STORAGE_PREFIXES,
   listObjectsByPrefix,
   deleteObjectsBestEffort,
-  publicUrlToKey,
 } from '@/lib/storage';
+import {
+  GC_PAGE_SIZE,
+  pageAllReferencedUrlKeys,
+  requireQueryRows,
+} from '@/lib/storage/gc-references';
 import { logger } from '@/lib/logger';
 import { monitorCron } from '@/lib/cron-monitor';
 import { unscoped } from '@/lib/supabase-guard';
@@ -75,6 +79,57 @@ interface PrefixSpec {
   referencedKeys: (candidates: string[]) => Promise<Set<string>>;
 }
 
+async function keysReferencedByColumn(
+  table: string,
+  column: 'storageKey' | 'storagePath',
+  candidates: string[],
+  label: string,
+): Promise<Set<string>> {
+  const { data, error } = await unscoped(
+    supabase.from(table),
+    'cron: cross-tenant discovery then per-row work',
+  )
+    .select(column)
+    .in(column, candidates);
+  const rows = requireQueryRows(
+    { data: data as Array<Record<string, string>> | null, error },
+    label,
+  );
+  return new Set(rows.map((r) => r[column]).filter(Boolean));
+}
+
+async function keysReferencedByUrlPages(
+  table: string,
+  select: string,
+  urlsFromRow: (row: Record<string, unknown>) => unknown[],
+  candidates: string[],
+): Promise<Set<string>> {
+  return pageAllReferencedUrlKeys({
+    candidates,
+    loadPage: async (afterId) => {
+      let query = unscoped(
+        supabase.from(table),
+        'cron: cross-tenant discovery then per-row work',
+      )
+        .select(select)
+        .order('id', { ascending: true })
+        .limit(GC_PAGE_SIZE);
+      if (afterId) {
+        query = query.gt('id', afterId);
+      }
+      const { data, error } = await query;
+      const rows = (data ?? []) as unknown as Array<Record<string, unknown>>;
+      return {
+        error,
+        rows: rows.map((row) => ({
+          id: String(row.id ?? ''),
+          urls: urlsFromRow(row),
+        })),
+      };
+    },
+  });
+}
+
 const PREFIX_SPECS: PrefixSpec[] = [
   {
     // Generic uploads via /api/files — every object is a File row, so any
@@ -82,34 +137,16 @@ const PREFIX_SPECS: PrefixSpec[] = [
     // (DB insert failed after upload, or the row was deleted).
     prefix: STORAGE_PREFIXES.files,
     label: 'files',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('File'), 'cron: cross-tenant discovery then per-row work')
-        .select('storageKey')
-        .in('storageKey', candidates);
-      return new Set(
-        ((data ?? []) as { storageKey: string }[])
-          .map((r) => r.storageKey)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByColumn('File', 'storageKey', candidates, 'files'),
   },
   {
     // Studio-generated media also lives in the File table (File.storageKey
     // under the studio/ prefix), referenced via StudioGeneration.fileId.
     prefix: STORAGE_PREFIXES.studio,
     label: 'studio',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('File'), 'cron: cross-tenant discovery then per-row work')
-        .select('storageKey')
-        .in('storageKey', candidates);
-      return new Set(
-        ((data ?? []) as { storageKey: string }[])
-          .map((r) => r.storageKey)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByColumn('File', 'storageKey', candidates, 'studio'),
   },
   {
     // Chat attachments uploaded via the prompt box. Every object is an
@@ -118,75 +155,31 @@ const PREFIX_SPECS: PrefixSpec[] = [
     // (DB insert failed after upload, or the row was swept on space delete).
     prefix: STORAGE_PREFIXES.chatAttachments,
     label: 'chat-attachments',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('Attachment'), 'cron: cross-tenant discovery then per-row work')
-        .select('storagePath')
-        .in('storagePath', candidates);
-      return new Set(
-        ((data ?? []) as { storagePath: string }[])
-          .map((r) => r.storagePath)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByColumn('Attachment', 'storagePath', candidates, 'chat-attachments'),
   },
   {
     prefix: STORAGE_PREFIXES.contactDocuments,
     label: 'contact-documents',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('ContactDocument'), 'cron: cross-tenant discovery then per-row work')
-        .select('storageKey')
-        .in('storageKey', candidates);
-      return new Set(
-        ((data ?? []) as { storageKey: string }[])
-          .map((r) => r.storageKey)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByColumn('ContactDocument', 'storageKey', candidates, 'contact-documents'),
   },
   {
     prefix: STORAGE_PREFIXES.dealDocuments,
     label: 'deal-documents',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('DealDocument'), 'cron: cross-tenant discovery then per-row work')
-        .select('storagePath')
-        .in('storagePath', candidates);
-      return new Set(
-        ((data ?? []) as { storagePath: string }[])
-          .map((r) => r.storagePath)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByColumn('DealDocument', 'storagePath', candidates, 'deal-documents'),
   },
   {
     prefix: STORAGE_PREFIXES.propertyPhotos,
     label: 'property-photos',
-    referencedKeys: async (candidates) => {
-      // Property.photos is a JSONB array of public URLs; we map every
-      // candidate KEY back through getPublicUrl-shape and check if any
-      // listed property contains the URL. Easier: pull every Property
-      // row's photos array for any space that has at least one row
-      // (Supabase doesn't have a clean "URL contains key" predicate),
-      // build the reverse map, then check membership.
-      const { data } = await unscoped(supabase.from('Property'), 'cron: cross-tenant discovery then per-row work').select('photos').limit(5000);
-      const referenced = new Set<string>();
-      for (const row of (data ?? []) as { photos: unknown }[]) {
-        const urls = Array.isArray(row.photos)
-          ? row.photos.filter(
-              (u): u is string => typeof u === 'string' && u.length > 0,
-            )
-          : [];
-        for (const url of urls) {
-          const key = publicUrlToKey(url);
-          if (key) referenced.add(key);
-        }
-      }
-      // Restrict the returned set to the candidates we were asked
-      // about so we don't carry the whole photo universe.
-      return new Set(candidates.filter((k) => referenced.has(k)));
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByUrlPages(
+        'Property',
+        'id, photos',
+        (row) => (Array.isArray(row.photos) ? row.photos : []),
+        candidates,
+      ),
   },
   {
     // Public profile cover image. Replacement-on-POST orphans the
@@ -195,35 +188,28 @@ const PREFIX_SPECS: PrefixSpec[] = [
     // — the sweeper catches them. The DELETE handler intentionally
     // keeps the object until the next upload so the realtor can
     // revert, so the active row's coverPhotoUrl is the only thing
-    // we need to keep.
+    // we need to keep. Newer rows store the key; legacy rows store
+    // a public URL — both must protect the live object.
     prefix: STORAGE_PREFIXES.profileCover,
     label: 'profile-cover',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('ProfilePage'), 'cron: cross-tenant discovery then per-row work')
-        .select('coverPhotoUrl')
-        .in('coverPhotoUrl', candidates);
-      return new Set(
-        ((data ?? []) as { coverPhotoUrl: string }[])
-          .map((r) => r.coverPhotoUrl)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByUrlPages(
+        'ProfilePage',
+        'id, coverPhotoUrl',
+        (row) => [row.coverPhotoUrl],
+        candidates,
+      ),
   },
   {
     prefix: STORAGE_PREFIXES.profilePhoto,
     label: 'profile-photo',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('ProfilePage'), 'cron: cross-tenant discovery then per-row work')
-        .select('profilePhotoUrl')
-        .in('profilePhotoUrl', candidates);
-      return new Set(
-        ((data ?? []) as { profilePhotoUrl: string }[])
-          .map((r) => r.profilePhotoUrl)
-          .filter(Boolean),
-      );
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByUrlPages(
+        'ProfilePage',
+        'id, profilePhotoUrl',
+        (row) => [row.profilePhotoUrl],
+        candidates,
+      ),
   },
   {
     // Branding assets uploaded via /api/upload — logo, realtor photo,
@@ -238,25 +224,13 @@ const PREFIX_SPECS: PrefixSpec[] = [
     // SpaceSetting reference is the only thing that should survive.
     prefix: STORAGE_PREFIXES.onboarding,
     label: 'onboarding',
-    referencedKeys: async (candidates) => {
-      const { data } = await unscoped(supabase
-        .from('SpaceSetting'), 'cron: cross-tenant discovery then per-row work')
-        .select('logoUrl, realtorPhotoUrl, intakeFaviconUrl')
-        .limit(5000);
-      const referenced = new Set<string>();
-      for (const row of (data ?? []) as {
-        logoUrl: string | null;
-        realtorPhotoUrl: string | null;
-        intakeFaviconUrl: string | null;
-      }[]) {
-        for (const url of [row.logoUrl, row.realtorPhotoUrl, row.intakeFaviconUrl]) {
-          if (!url) continue;
-          const key = publicUrlToKey(url);
-          if (key) referenced.add(key);
-        }
-      }
-      return new Set(candidates.filter((k) => referenced.has(k)));
-    },
+    referencedKeys: (candidates) =>
+      keysReferencedByUrlPages(
+        'SpaceSetting',
+        'id, logoUrl, realtorPhotoUrl, intakeFaviconUrl',
+        (row) => [row.logoUrl, row.realtorPhotoUrl, row.intakeFaviconUrl],
+        candidates,
+      ),
   },
 ];
 
